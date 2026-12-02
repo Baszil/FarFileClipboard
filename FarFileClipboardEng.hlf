@@ -54,6 +54,8 @@ Template placeholders: #{name}# — basename without the final extension (full n
 
 By default the Far progress window, preliminary checks and the FarFileClipboard conflict dialog are enabled; the Windows system progress window is disabled.
 
+   In 1.0.4 cancellation also requests interruption of synchronous I/O and outgoing COM calls. Some Windows providers do not support interruption; completion is reported only after the operation returns.
+
 @Commands
 $ #Commands and clipboard behavior#
 

@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
 
-project(FarFileClipboard VERSION 1.0.3 LANGUAGES CXX RC)
+project(FarFileClipboard VERSION 1.0.4 LANGUAGES CXX RC)
 
 option(FFC_CANCEL_DIAGNOSTICS "Enable verbose cancellation/input diagnostics" OFF)
 
@@ -109,4 +109,5 @@ if(FFC_BUILD_REGRESSION_TESTS)
     endif()
     target_link_libraries(ffc_merge_regression PRIVATE shell32 ole32 user32)
     add_test(NAME clipboard_merge_regression COMMAND ffc_merge_regression)
+    set_tests_properties(clipboard_merge_regression PROPERTIES TIMEOUT 90)
 endif()

@@ -417,10 +417,12 @@ struct BackgroundShellPasteJob : BackgroundJobBase
     BackgroundShellPasteJob() { Type = BackgroundJobType::ShellPaste; }
     ~BackgroundShellPasteJob()
     {
-        if (MarshaledDataObject)
-            MarshaledDataObject->Release();
+        for (auto pidl : SourceIds)
+            CoTaskMemFree(pidl);
     }
-    IStream* MarshaledDataObject = nullptr;
+    // Absolute PIDLs are plain Shell identifier data, not COM interfaces
+    // owned by Far's apartment. The worker creates its own Shell objects.
+    std::vector<PIDLIST_ABSOLUTE> SourceIds;
     std::wstring DestinationDirectory;
     std::vector<BackgroundShellPastePlanItem> Plan;
     bool UsePlan = false;
@@ -627,6 +629,17 @@ void ShowMessage(const std::wstring& text, bool warning = false)
         0);
 }
 
+void ClearProgressCancelPrompt()
+{
+    // Publish the predicate under the same mutex used by wait(). Otherwise
+    // notification can occur between the predicate check and the wait.
+    {
+        std::lock_guard<std::mutex> lock(g_ProgressCancelPromptMutex);
+        g_ProgressCancelPromptActive.store(false);
+    }
+    g_ProgressCancelPromptCv.notify_all();
+}
+
 void WaitWhileProgressCancelPromptActive()
 {
     if (!g_ProgressCancelPromptActive.load())
@@ -722,8 +735,7 @@ intptr_t WINAPI ProgressDialogProc(HANDLE dialog, intptr_t msg, intptr_t param1,
         if (confirmed)
             commitCancel();
 
-        g_ProgressCancelPromptActive.store(false);
-        g_ProgressCancelPromptCv.notify_all();
+        ClearProgressCancelPrompt();
 
         if (!confirmed && g_Info.SendDlgMessage)
         {
@@ -1116,8 +1128,7 @@ void BeginNativeProgress(bool move, bool showSystemProgressUi, bool showTotal)
         showSystemProgressUi ? 1 : 0,
         showTotal ? 1 : 0);
     g_ProgressCancelRequested.store(false);
-    g_ProgressCancelPromptActive.store(false);
-    g_ProgressCancelPromptCv.notify_all();
+    ClearProgressCancelPrompt();
     InterlockedExchange(&g_ProgressWin32CancelFlag, FALSE);
     g_ProgressTotal.store(0);
     g_ProgressDone.store(0);
@@ -1353,8 +1364,7 @@ void EndNativeProgress()
     g_ProgressDialog = nullptr;
     g_ProgressDialogRunning.store(false);
     g_ProgressCancelRequested.store(false);
-    g_ProgressCancelPromptActive.store(false);
-    g_ProgressCancelPromptCv.notify_all();
+    ClearProgressCancelPrompt();
     InterlockedExchange(&g_ProgressWin32CancelFlag, FALSE);
     g_ProgressShowTotal.store(false);
     g_ProgressCurrentTotalBytes.store(0);
@@ -1612,7 +1622,8 @@ private:
 class FileOperationProgressSink final : public IFileOperationProgressSink
 {
 public:
-    FileOperationProgressSink() = default;
+    explicit FileOperationProgressSink(bool detailedMetadata = true)
+        : detailedMetadata_(detailedMetadata) {}
 
     HRESULT Result() const { return firstFailure_; }
     const std::wstring& ErrorPath() const { return errorPath_; }
@@ -1627,7 +1638,7 @@ public:
             return;
         firstFailure_ = FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         PWSTR name = nullptr;
-        if (item && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name)
+        if (detailedMetadata_ && item && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name)
             errorPath_ = name;
         if (name) CoTaskMemFree(name);
         DebugLog(L"Shell incomplete result=0x%08lX item='%ls'",
@@ -1690,7 +1701,8 @@ public:
         IShellItem* destinationFolder,
         LPCWSTR newName) override
     {
-        SetCurrentProgressItem(item, destinationFolder, newName);
+        if (CheckCancelled() != S_OK) return E_ABORT;
+        if (detailedMetadata_) SetCurrentProgressItem(item, destinationFolder, newName);
         QueueProgressUpdate(g_ProgressTotal.load(), g_ProgressDone.load());
         return CheckCancelled();
     }
@@ -1709,7 +1721,8 @@ public:
         IShellItem* destinationFolder,
         LPCWSTR newName) override
     {
-        SetCurrentProgressItem(item, destinationFolder, newName);
+        if (CheckCancelled() != S_OK) return E_ABORT;
+        if (detailedMetadata_) SetCurrentProgressItem(item, destinationFolder, newName);
         QueueProgressUpdate(g_ProgressTotal.load(), g_ProgressDone.load());
         return CheckCancelled();
     }
@@ -1746,7 +1759,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE UpdateProgress(UINT total, UINT done) override
     {
-        RefreshCurrentProgressFromTarget();
+        if (CheckCancelled() != S_OK) return E_ABORT;
+        if (detailedMetadata_) RefreshCurrentProgressFromTarget();
         QueueProgressUpdate(total, done);
         return CheckCancelled();
     }
@@ -1762,6 +1776,7 @@ private:
         return g_ProgressCancelRequested.load() ? E_ABORT : S_OK;
     }
 
+    bool detailedMetadata_ = true;
     HRESULT firstFailure_ = S_OK;
     std::wstring errorPath_;
     volatile LONG refs_ = 1;
@@ -2858,14 +2873,13 @@ struct ShellClipboardData
     ShellClipboardData(const ShellClipboardData&) = delete;
     ShellClipboardData& operator=(const ShellClipboardData&) = delete;
 
-    ~ShellClipboardData()
+    ~ShellClipboardData() { Reset(); }
+
+    void Reset()
     {
-        if (Items)
-            Items->Release();
-        if (DataObject)
-            DataObject->Release();
-        if (OleInitialized)
-            OleUninitialize();
+        if (Items) { Items->Release(); Items = nullptr; }
+        if (DataObject) { DataObject->Release(); DataObject = nullptr; }
+        if (OleInitialized) { OleUninitialize(); OleInitialized = false; }
     }
 };
 
@@ -2985,13 +2999,15 @@ struct ShellMergeStage
     std::wstring Root;
     std::vector<std::wstring> Sources;
     std::vector<std::wstring> Targets;
-    ~ShellMergeStage()
+    ~ShellMergeStage() { Cleanup(); }
+    void Cleanup()
     {
         if (!Root.empty())
         {
             std::error_code ec;
             std::filesystem::remove_all(std::filesystem::path(Root), ec);
             DebugLog(L"Shell staging cleanup '%ls' ec=%d", Root.c_str(), ec.value());
+            Root.clear();
         }
     }
     HRESULT Create()
@@ -3069,6 +3085,83 @@ HRESULT VerifyStagedMerge(const ShellMergeStage& stage, std::wstring& errorPath)
     return S_OK;
 }
 
+// Retain the selected objects, not the clipboard COM apartment. Fail closed
+// if the provider cannot supply a stable absolute identifier.
+HRESULT SnapshotShellIds(IShellItemArray* items, std::vector<PIDLIST_ABSOLUTE>& ids)
+{
+    DWORD count = 0;
+    if (!items) return E_POINTER;
+    HRESULT hr = items->GetCount(&count);
+    if (FAILED(hr)) return hr;
+    if (!count) return E_INVALIDARG;
+    ids.reserve(count);
+    for (DWORD i = 0; i < count; ++i)
+    {
+        IShellItem* item = nullptr;
+        hr = items->GetItemAt(i, &item);
+        if (FAILED(hr) || !item) return FAILED(hr) ? hr : E_UNEXPECTED;
+        PIDLIST_ABSOLUTE id = nullptr;
+        hr = SHGetIDListFromObject(item, &id);
+        item->Release();
+        if (FAILED(hr) || !id)
+        {
+            CoTaskMemFree(id);
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+        ids.push_back(id);
+    }
+    return S_OK;
+}
+
+// Best-effort interrupt of synchronous outgoing COM calls and Win32 I/O.
+// This does not forcibly kill a thread or claim that all providers support
+// cancellation. Join before publishing completion to avoid thread-ID reuse.
+class WorkerCancelMonitor
+{
+public:
+    WorkerCancelMonitor() noexcept
+    {
+        threadId_ = GetCurrentThreadId();
+        comEnabled_ = SUCCEEDED(CoEnableCallCancellation(nullptr));
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                GetCurrentProcess(), &worker_, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            worker_ = nullptr;
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stop_) return;
+        try
+        {
+            monitor_ = std::thread([this]()
+            {
+                const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                while (WaitForSingleObject(stop_, 100) == WAIT_TIMEOUT)
+                {
+                    if (!g_ProgressCancelRequested.load()) continue;
+                    if (worker_) CancelSynchronousIo(worker_);
+                    if (comEnabled_ && SUCCEEDED(co)) CoCancelCall(threadId_, 0);
+                }
+                if (SUCCEEDED(co)) CoUninitialize();
+            });
+        }
+        catch (...) { /* cooperative cancellation remains available */ }
+    }
+    ~WorkerCancelMonitor() { Stop(); }
+    void Stop() noexcept
+    {
+        if (stop_) SetEvent(stop_);
+        if (monitor_.joinable()) monitor_.join();
+        if (stop_) { CloseHandle(stop_); stop_ = nullptr; }
+        if (worker_) { CloseHandle(worker_); worker_ = nullptr; }
+        if (comEnabled_) { CoDisableCallCancellation(nullptr); comEnabled_ = false; }
+    }
+    WorkerCancelMonitor(const WorkerCancelMonitor&) = delete;
+    WorkerCancelMonitor& operator=(const WorkerCancelMonitor&) = delete;
+private:
+    DWORD threadId_ = 0;
+    bool comEnabled_ = false;
+    HANDLE worker_ = nullptr, stop_ = nullptr;
+    std::thread monitor_;
+};
+
 bool StartBackgroundShellPaste(
     ShellClipboardData& clip,
     const std::wstring& destination,
@@ -3083,24 +3176,22 @@ bool StartBackgroundShellPaste(
         return true;
     }
 
-    IStream* marshaled = nullptr;
-    const HRESULT marshalResult = CoMarshalInterThreadInterfaceInStream(
-        IID_IDataObject, clip.DataObject, &marshaled);
-    if (FAILED(marshalResult) || !marshaled)
-    {
-        g_BackgroundOperationRunning.store(false);
-        return false;
-    }
-
     auto* state = new (std::nothrow) BackgroundShellPasteJob();
     if (!state)
     {
-        marshaled->Release();
+        g_BackgroundOperationRunning.store(false);
+        return false;
+    }
+    HRESULT snapshotResult = E_FAIL;
+    try { snapshotResult = SnapshotShellIds(clip.Items, state->SourceIds); }
+    catch (...) { snapshotResult = E_OUTOFMEMORY; }
+    if (FAILED(snapshotResult))
+    {
+        delete state;
         g_BackgroundOperationRunning.store(false);
         return false;
     }
 
-    state->MarshaledDataObject = marshaled;
     state->DestinationDirectory = destination;
     state->Plan = std::move(plan);
     state->UsePlan = usePlan;
@@ -3116,6 +3207,8 @@ bool StartBackgroundShellPaste(
     const bool showOverallProgress = state->UsePlan
         ? (state->Plan.size() > 1 || ProgressShellItemsNeedOverallBar(clip.Items))
         : ProgressShellItemsNeedOverallBar(clip.Items);
+    // Release every main-apartment clipboard interface before the modal Far dialog.
+    clip.Reset();
     BeginNativeProgress(state->Move, state->ShowSystemProgressUi, showOverallProgress);
 
     try
@@ -3127,7 +3220,7 @@ bool StartBackgroundShellPaste(
             HRESULT hr = coInitialized ? S_OK : coResult;
             BOOL aborted = FALSE;
 
-            IDataObject* dataObject = nullptr;
+            WorkerCancelMonitor cancelMonitor;
             IShellItemArray* items = nullptr;
             IShellItem* destinationItem = nullptr;
             IFileOperation* operation = nullptr;
@@ -3144,21 +3237,18 @@ bool StartBackgroundShellPaste(
             if (SUCCEEDED(hr) && stageMerge)
                 hr = stage.Create();
 
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr) && !g_ProgressCancelRequested.load())
             {
-                IStream* stream = state->MarshaledDataObject;
-                state->MarshaledDataObject = nullptr; // CoGet... consumes stream
-                hr = CoGetInterfaceAndReleaseStream(
-                    stream, IID_IDataObject, reinterpret_cast<void**>(&dataObject));
+                std::vector<PCIDLIST_ABSOLUTE> ids(state->SourceIds.begin(), state->SourceIds.end());
+                hr = SHCreateShellItemArrayFromIDLists(
+                    static_cast<UINT>(ids.size()), ids.data(), &items);
+                if (SUCCEEDED(hr) && !items) hr = E_UNEXPECTED;
             }
+            else if (SUCCEEDED(hr)) hr = E_ABORT;
 
-            if (SUCCEEDED(hr) && state->UsePlan)
-            {
-                hr = SHCreateShellItemArrayFromDataObject(
-                    dataObject, IID_PPV_ARGS(&items));
-            }
-
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr) && g_ProgressCancelRequested.load()) hr = E_ABORT;
+            // Staged extraction never needs a Shell binding to the real destination.
+            if (SUCCEEDED(hr) && !stageMerge)
             {
                 hr = SHCreateItemFromParsingName(
                     state->DestinationDirectory.c_str(),
@@ -3166,6 +3256,7 @@ bool StartBackgroundShellPaste(
                     IID_PPV_ARGS(&destinationItem));
             }
 
+            if (SUCCEEDED(hr) && g_ProgressCancelRequested.load()) hr = E_ABORT;
             if (SUCCEEDED(hr))
             {
                 hr = CoCreateInstance(
@@ -3177,7 +3268,7 @@ bool StartBackgroundShellPaste(
 
             if (SUCCEEDED(hr))
             {
-                progressSink = new (std::nothrow) FileOperationProgressSink();
+                progressSink = new (std::nothrow) FileOperationProgressSink(!stageMerge);
                 if (!progressSink)
                     hr = E_OUTOFMEMORY;
                 else
@@ -3220,13 +3311,14 @@ bool StartBackgroundShellPaste(
                 if (SUCCEEDED(hr) && !state->UsePlan)
                 {
                     hr = state->Move
-                        ? operation->MoveItems(dataObject, destinationItem)
-                        : operation->CopyItems(dataObject, destinationItem);
+                        ? operation->MoveItems(items, destinationItem)
+                        : operation->CopyItems(items, destinationItem);
                 }
                 else if (SUCCEEDED(hr))
                 {
                     for (const auto& planItem : state->Plan)
                     {
+                        if (g_ProgressCancelRequested.load()) { hr = E_ABORT; break; }
                         IShellItem* item = nullptr;
                         hr = items->GetItemAt(planItem.Index, &item);
                         if (FAILED(hr) || !item)
@@ -3303,9 +3395,6 @@ bool StartBackgroundShellPaste(
                 destinationItem->Release();
             if (items)
                 items->Release();
-            if (dataObject)
-                dataObject->Release();
-
             if (stageMerge && SUCCEEDED(hr) && !aborted && !g_ProgressCancelRequested.load())
             {
                 // Reject missing or wrong-kind materialized roots BEFORE any real target changes.
@@ -3342,6 +3431,8 @@ bool StartBackgroundShellPaste(
                     }
                 }
             }
+            stage.Cleanup();
+            cancelMonitor.Stop();
             if (coInitialized)
                 CoUninitialize();
 
@@ -3984,6 +4075,7 @@ bool StartBackgroundPaste(BackgroundPasteJob job)
                 static_cast<unsigned long long>(state->Items.size()));
             const HRESULT coResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             const bool coInitialized = SUCCEEDED(coResult);
+            WorkerCancelMonitor cancelMonitor;
             DebugLog(
                 L"background worker CoInitializeEx hr=0x%08lX initialized=%d",
                 static_cast<unsigned long>(coResult),
@@ -4101,6 +4193,7 @@ bool StartBackgroundPaste(BackgroundPasteJob job)
                 state->ErrorCode = rc;
             }
 
+            cancelMonitor.Stop();
             if (coInitialized)
                 CoUninitialize();
 
@@ -5732,7 +5825,7 @@ extern "C" __declspec(dllexport) void WINAPI GetGlobalInfoW(GlobalInfo* info)
 
     info->StructSize = sizeof(GlobalInfo);
     info->MinFarVersion = { 3, 0, 0, 4326, VS_RELEASE };
-    info->Version = { 1, 0, 3, 0, VS_RELEASE };
+    info->Version = { 1, 0, 4, 0, VS_RELEASE };
     info->Guid = PluginGuid;
     info->Title = L"FarFileClipboard";
     info->Description = L"Windows file clipboard integration for Far Manager";
@@ -5746,7 +5839,7 @@ extern "C" __declspec(dllexport) void WINAPI SetStartupInfoW(const PluginStartup
         return;
 
     ResetDebugLog();
-    DebugLog(L"=== FarFileClipboard 1.0.3 diagnostic build START ===");
+    DebugLog(L"=== FarFileClipboard 1.0.4 diagnostic build START ===");
     DebugLog(L"debugLogPath='%ls'", DebugLogPath().c_str());
     DebugLog(
         L"SetStartupInfoW info=%p StructSize=%llu ModuleName='%ls'",

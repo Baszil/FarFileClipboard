@@ -1,6 +1,11 @@
 ﻿# Changelog
 
-## Unreleased
+## Unreleased — 1.0.4 candidate
+
+- Recreate Shell items on the worker from absolute PIDLs instead of marshaling the main-thread clipboard IDataObject into the modal dialog.
+- Fix lost wakeup in cancel confirmation; request cancellation of synchronous I/O and outbound COM calls from a separate monitor. Cancellation remains best effort for unsupported system calls.
+- Avoid binding the final destination and additional per-file metadata queries during staged extraction. Clean up staging before signaling completion.
+- Retain 1.0.3 native merge and byte verification. Add Windows regression coverage for cancellation wakeup, synchronous I/O cancellation and Shell item reconstruction. Pending real Far/Windows regression.
 
 ## 1.0.3 — 2026-12-02
 

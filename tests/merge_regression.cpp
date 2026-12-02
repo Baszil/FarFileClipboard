@@ -70,6 +70,82 @@ int main()
         FileOperationProgressSink sink3;
         sink3.FinishOperations(E_FAIL);
         Check(sink3.Result() == E_FAIL, "final failure captured");
+        // Repeat the actual production condition-variable handoff. A lost
+        // notification would hang this test (CTest enforces a timeout).
+        for (int i = 0; i < 256; ++i)
+        {
+            g_ProgressCancelPromptActive.store(true);
+            std::thread waiter([] { WaitWhileProgressCancelPromptActive(); });
+            if (i % 2) std::this_thread::yield();
+            ClearProgressCancelPrompt();
+            waiter.join();
+        }
+        Check(!g_ProgressCancelPromptActive.load(), "cancel confirmation wakeup");
+
+        HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        Check(SUCCEEDED(co), "initialize test COM apartment");
+        BackgroundShellPasteJob shellJob;
+        IShellItem* sourceItem = nullptr;
+        Check(SUCCEEDED(SHCreateItemFromParsingName(src.c_str(), nullptr,
+              IID_PPV_ARGS(&sourceItem))) && sourceItem, "create Shell fixture item");
+        IShellItemArray* sourceArray = nullptr;
+        Check(SUCCEEDED(SHCreateShellItemArrayFromShellItem(sourceItem,
+              IID_PPV_ARGS(&sourceArray))) && sourceArray, "create Shell fixture array");
+        Check(SUCCEEDED(SnapshotShellIds(sourceArray, shellJob.SourceIds)), "snapshot absolute PIDLs");
+        sourceArray->Release();
+        sourceItem->Release();
+        CoUninitialize();
+        bool recreated = false;
+        std::thread shellWorker([&] {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (FAILED(hr)) return;
+            std::vector<PCIDLIST_ABSOLUTE> ids(shellJob.SourceIds.begin(), shellJob.SourceIds.end());
+            IShellItemArray* array = nullptr;
+            if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(static_cast<UINT>(ids.size()), ids.data(), &array)) && array)
+            {
+                DWORD count = 0;
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(array->GetCount(&count)) && count == 1 &&
+                    SUCCEEDED(array->GetItemAt(0, &item)) && item)
+                {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
+                        recreated = PathsEqualNoCase(src.wstring(), path);
+                    CoTaskMemFree(path);
+                    item->Release();
+                }
+                array->Release();
+            }
+            CoUninitialize();
+        });
+        shellWorker.join();
+        Check(recreated, "recreate Shell item independently of original COM apartment");
+
+        HANDLE reader = nullptr, writer = nullptr;
+        Check(CreatePipe(&reader, &writer, nullptr, 0) != FALSE, "create blocked I/O fixture");
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        Check(ready && done, "create cancellation fixture events");
+        DWORD readError = ERROR_SUCCESS;
+        std::thread ioWorker([&] {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            WorkerCancelMonitor monitor;
+            SetEvent(ready);
+            char byte = 0;
+            DWORD read = 0;
+            if (!ReadFile(reader, &byte, 1, &read, nullptr)) readError = GetLastError();
+            monitor.Stop();
+            if (SUCCEEDED(hr)) CoUninitialize();
+            SetEvent(done);
+        });
+        const bool started = WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0;
+        g_ProgressCancelRequested.store(true);
+        const bool stopped = WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+        if (!stopped) { DWORD written = 0; WriteFile(writer, "x", 1, &written, nullptr); }
+        ioWorker.join();
+        g_ProgressCancelRequested.store(false);
+        CloseHandle(reader); CloseHandle(writer); CloseHandle(ready); CloseHandle(done);
+        Check(started && stopped && readError == ERROR_OPERATION_ABORTED, "interrupt blocked synchronous read");
         return 0;
     }
     catch (const std::exception& e)

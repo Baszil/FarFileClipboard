@@ -45,10 +45,10 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item "dist/FarFileClipboard-${{ matrix.arch }}" "$stage/FarFileClipboard" -Recurse
           Copy-Item install.cmd,install.ps1,README.md,README.ru.md $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath "FarFileClipboard-1.0.3-${{ matrix.arch }}.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "FarFileClipboard-1.0.4-${{ matrix.arch }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FarFileClipboard-1.0.3-${{ matrix.arch }}
-          path: FarFileClipboard-1.0.3-${{ matrix.arch }}.zip
+          name: FarFileClipboard-1.0.4-${{ matrix.arch }}
+          path: FarFileClipboard-1.0.4-${{ matrix.arch }}.zip
           if-no-files-found: error

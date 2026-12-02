@@ -4,6 +4,10 @@
 
 [Русская версия](README.ru.md)
 
+## Bugfix candidate 1.0.4
+
+Removes cross-apartment clipboard COM interface marshaling before the modal Far progress dialog. The worker recreates Shell items from captured absolute identifiers; staged merges no longer bind the real destination through Shell. Fixes a lost-wakeup race in cancellation confirmation and adds best-effort cancellation of synchronous Win32 I/O and outgoing COM calls. Staged extraction uses aggregate Shell progress without additional per-file metadata requests. Existing merge verification is retained. Providers may still block in uncancellable calls; this candidate requires Windows/Far validation before release.
+
 ## Bugfix 1.0.3
 
 Fixes silent incomplete transfers, including copying a folder from an open Explorer ZIP onto an existing folder in Far. With the plugin conflict dialog and **Replace**, the virtual copy is first extracted into an isolated temporary directory, then merged recursively and checked byte for byte against the extracted files. Existing destination-only files are preserved. Windows conflict mode continues to delegate conflict decisions to Windows. Unexpected copy/merge failures are reported; a cancelled or failed merge can still leave already completed files in place and is not undoable. Allow extra temporary disk space for the staged extraction.
@@ -97,7 +101,7 @@ Create all three architecture-specific release ZIPs plus one universal ZIP conta
 package-all.cmd
 ```
 
-The universal `FarFileClipboard-1.0.3-all.zip` contains `FarFileClipboard-x86`, `FarFileClipboard-x64` and `FarFileClipboard-ARM64`. The installer reads the PE architecture of the actual target `Far.exe` and selects the matching directory automatically; the architecture of PowerShell or Windows itself does not affect that choice.
+The universal `FarFileClipboard-1.0.4-all.zip` contains `FarFileClipboard-x86`, `FarFileClipboard-x64` and `FarFileClipboard-ARM64`. The installer reads the PE architecture of the actual target `Far.exe` and selects the matching directory automatically; the architecture of PowerShell or Windows itself does not affect that choice.
 
 ## Install
 
