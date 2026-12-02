@@ -97,25 +97,47 @@ int main()
         CoUninitialize();
         bool recreated = false;
         std::thread shellWorker([&] {
+            auto report = [](const char* step, HRESULT hr) {
+                std::cerr << "Shell recreation: " << step << " HRESULT=0x"
+                          << std::hex << static_cast<unsigned long>(hr) << std::dec << '\n';
+                return SUCCEEDED(hr);
+            };
             HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            if (FAILED(hr)) return;
+            if (!report("CoInitializeEx", hr)) return;
             std::vector<PCIDLIST_ABSOLUTE> ids(shellJob.SourceIds.begin(), shellJob.SourceIds.end());
             IShellItemArray* array = nullptr;
-            if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(static_cast<UINT>(ids.size()), ids.data(), &array)) && array)
+            hr = SHCreateShellItemArrayFromIDLists(static_cast<UINT>(ids.size()), ids.data(), &array);
+            if (report("SHCreateShellItemArrayFromIDLists", hr) && array)
             {
                 DWORD count = 0;
                 IShellItem* item = nullptr;
-                if (SUCCEEDED(array->GetCount(&count)) && count == 1 &&
-                    SUCCEEDED(array->GetItemAt(0, &item)) && item)
+                hr = array->GetCount(&count);
+                std::cerr << "Shell recreation: item count=" << count << '\n';
+                if (report("GetCount", hr) && count == 1)
                 {
-                    PWSTR path = nullptr;
-                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
-                        recreated = PathsEqualNoCase(src.wstring(), path);
-                    CoTaskMemFree(path);
-                    item->Release();
+                    hr = array->GetItemAt(0, &item);
+                    if (report("GetItemAt", hr) && item)
+                    {
+                        PWSTR path = nullptr;
+                        hr = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+                        if (report("GetDisplayName", hr) && path)
+                        {
+                            // Shell may return a different spelling of the same directory.
+                            // Require identity of the actual filesystem object, not its name.
+                            std::error_code ec;
+                            recreated = fs::equivalent(src, fs::path(path), ec) && !ec;
+                            std::cerr << "Shell recreation: same filesystem object=" << recreated
+                                      << ", filesystem error=" << ec.value() << '\n';
+                            if (!recreated)
+                                std::wcerr << L"Expected: " << src.wstring()
+                                           << L"\nActual: " << path << L'\n';
+                        }
+                        CoTaskMemFree(path);
+                    }
+                    if (item) item->Release();
                 }
-                array->Release();
             }
+            if (array) array->Release();
             CoUninitialize();
         });
         shellWorker.join();
