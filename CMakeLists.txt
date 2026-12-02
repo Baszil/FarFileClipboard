@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
 
-project(FarFileClipboard VERSION 1.0.2 LANGUAGES CXX RC)
+project(FarFileClipboard VERSION 1.0.3 LANGUAGES CXX RC)
 
 option(FFC_CANCEL_DIAGNOSTICS "Enable verbose cancellation/input diagnostics" OFF)
 
@@ -90,3 +90,23 @@ add_custom_command(TARGET FarFileClipboard POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RUNTIME_FILES} "${DIST_DIR}"
     COMMENT "Preparing dist/FarFileClipboard-${FFC_ARCH}"
 )
+
+# Opt-in executable regression test. It includes the actual native copy and
+# verification implementation and does not require Far or Explorer automation.
+option(FFC_BUILD_REGRESSION_TESTS "Build clipboard merge regression tests" OFF)
+if(FFC_BUILD_REGRESSION_TESTS)
+    enable_testing()
+    add_executable(ffc_merge_regression tests/merge_regression.cpp)
+    target_compile_features(ffc_merge_regression PRIVATE cxx_std_17)
+    target_compile_definitions(ffc_merge_regression PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        _WIN32_WINNT=0x0601 FFC_ARCH_NAME=L"${FFC_ARCH}"
+    )
+    if(MSVC)
+        target_compile_options(ffc_merge_regression PRIVATE /W4 /permissive- /utf-8 /EHsc)
+        set_property(TARGET ffc_merge_regression PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    target_link_libraries(ffc_merge_regression PRIVATE shell32 ole32 user32)
+    add_test(NAME clipboard_merge_regression COMMAND ffc_merge_regression)
+endif()

@@ -57,12 +57,12 @@ Suggested repository name: `FarFileClipboard`.
 Push the repository and create a version tag, for example:
 
 ```text
-v1.0.2
+v1.0.3
 ```
 
-The release workflow accepts any `v*` tag and derives the package version from the tag name. The included GitHub Actions workflows build x86, x64 and ARM64 on Windows for every push/PR. Version tags create three binary ZIP assets plus the source ZIP.
+The release workflow accepts any `v*` tag and derives the package version from the tag name. The included GitHub Actions workflows build x86, x64 and ARM64 on Windows for every push/PR. Version tags create three architecture-specific binary ZIP assets, a universal `-all.zip` installer, and the source ZIP.
 
-Before tagging a release, verify that the regular `build` workflow, the x86 functional test, and both ARM64 workflows are green:
+Before tagging a release, verify the `build` workflow (including the x64 merge regression), the x86 functional test, and both ARM64 workflows are green. Run the manual Explorer ZIP replacement regression in `docs/TESTING.md` as well. Then push the annotated `v1.0.3` tag; the release workflow runs the x64 regression and x86 Far smoke test before publishing:
 
 - `x86 functional test` — starts real 32-bit Far, verifies exact exports and F11 discovery, then performs Copy/Paste between two real panel directories through the plugin menu.
 

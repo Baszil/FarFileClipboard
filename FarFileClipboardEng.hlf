@@ -65,6 +65,8 @@ $ #Commands and clipboard behavior#
 
 When copying/cutting from Far, the plugin uses CF_HDROP and the preferred drop effect, so the clipboard interoperates with Explorer and other compatible applications. Paste into Far also supports virtual Shell objects without ordinary paths, for example files copied directly from a ZIP opened in Explorer.
 
+With the plugin conflict dialog, Replace on an existing folder from an Explorer ZIP extracts to a temporary directory, merges recursively, and checks file contents. Destination-only files are preserved. Errors are reported; completed files are not rolled back if the merge fails or is cancelled. Extra temporary disk space is required.
+
 @UndoRedo
 $ #Undo and Redo#
 

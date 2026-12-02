@@ -107,6 +107,17 @@ With **Pre-check invalid operations** disabled:
 6. Use a sufficiently large ZIP and verify Far remains interactive while the Shell extraction/copy is still running. With the Windows progress option disabled, no Explorer-style progress window should appear.
 7. Verify Undo/Redo is unavailable for this virtual-source paste and that no unrelated previous history survives it.
 
+## 1.0.3 regression: replace a folder from an Explorer ZIP
+
+1. Create a ZIP containing `QOOM/Effects/QWAmbl3_1/new.txt`, `QOOM/Effects/existing.txt` (content `NEW`), and an empty subdirectory. Prepare the Far destination with `QOOM/Effects/existing.txt` (content `OLD`, same length) and `QOOM/Backup/keep.txt` absent from the ZIP.
+2. Open the ZIP in Explorer, copy `QOOM` with Ctrl+C, paste into the parent in Far with Ctrl+Shift+V, and choose **Replace** in the plugin conflict dialog. Verify the new file and empty subdirectory exist, the old file now contains `NEW`, and `keep.txt` is unchanged. Compare SHA-256 hashes against an independently extracted copy of the ZIP.
+3. Repeat with a Cyrillic name, multiple selected objects, and Ctrl+Shift+D; repeat with an ordinary extracted filesystem source (CF_HDROP).
+4. Lock a destination file against replacement and repeat. Expect a visible error, not silent success; previously completed files need not be rolled back. Repeat with deliberate cancellation during extraction and during the native merge; verify the existing file currently being copied is not destroyed. Inspect the temporary directory after completion.
+5. Repeat with Windows conflict mode and Auto rename, and check explicit Skip, Rename, and Cancel. Windows conflict mode does not use staged replacement. Verify ordinary Copy/Cut and Undo/Redo still work.
+6. For diagnostics, configure a separate x64 build with `cmake -S . -B build-debug-transfer -G "Visual Studio 17 2022" -A x64 -DFFC_CANCEL_DIAGNOSTICS=ON`, then `cmake --build build-debug-transfer --config Release`. Install the matching DLL after Far closes. Reproduce the problem and inspect `%TEMP%\FarFileClipboard-cancel-debug.log` for `Paste route`, `Shell plan`, `Shell staging complete`, `Shell native merge end`, and `Shell staged verification`. This log can contain private paths and input events; redact it before sharing. Public release builds leave diagnostics off.
+
+Automated Windows regression (x64): configure with `-DFFC_BUILD_REGRESSION_TESTS=ON`, build Release, then `ctest --test-dir build-x64 -C Release --output-on-failure`. This directly exercises the native merge and verification functions plus Shell progress-sink result handling; it does not simulate Explorer's ZIP provider or Far's actual clipboard UI. The manual test above remains required.
+
 ## UI polish checks
 - Name-conflict dialog uses Far's warning color scheme and the localized Warning title.
 - Choosing Cancel in the conflict dialog returns directly to the panel without a second "operation cancelled" popup.

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.0.3 — 2026-12-02
+
+- Fixed silent incomplete Shell copy/move operations: capture per-item and final HRESULTs, report unexpected incomplete transfers, and use early failure when Windows error UI is suppressed.
+- Fixed planned replacement of existing folders by virtual Shell copies (including Explorer ZIP): extract into isolated temporary folders, merge recursively with the native copy engine, and compare the final files byte for byte with the extracted files. Keep destination-only files.
+- Fail when a planned Shell item cannot be obtained; check the resulting native file size and do not replay a partially applied native operation through the Shell fallback.
+- Added transfer-route diagnostics to the existing opt-in cancellation log. Public builds keep diagnostics disabled by default.
+- Added a Windows regression test for native merge, byte verification, missing files, cancellation and Shell result handling; updated English/Russian documentation and release packaging.
+
 ## 1.0.2 — 2026-10-05
 
 - Fixed progress/input starvation: `ACTL_SYNCHRO` returns 0 by contract, but the previous coalescing code treated that 0 as a failure and immediately cleared its "sync queued" guard. During directory copies this allowed every `CopyFileEx` progress callback to enqueue another main-thread redraw, competing directly with Far's `GetInputRecord` path. Progress redraws are now coalesced correctly, capped at about 20 Hz, and never have more than one synchro request outstanding.

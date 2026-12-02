@@ -6,6 +6,10 @@
 #include <ole2.h>
 #include <shobjidl.h>
 #include <propkeydef.h>
+#include <sherrors.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 
 #include <algorithm>
 #include <array>
@@ -146,8 +150,8 @@ char g_ProgressSyncToken = 0;
 // ---------------------------------------------------------------------------
 // Optional cancellation diagnostics.
 //
-// Release builds compile this out completely. It can be enabled explicitly
-// with -DFFC_CANCEL_DIAGNOSTICS=ON when reproducing input/cancellation issues.
+// Enable with -DFFC_CANCEL_DIAGNOSTICS=ON to diagnose clipboard transfers.
+// Public release builds do not log local paths or input events by default.
 // ---------------------------------------------------------------------------
 #ifdef FFC_CANCEL_DIAGNOSTICS
 std::mutex g_DebugLogMutex;
@@ -403,6 +407,9 @@ struct BackgroundShellPastePlanItem
 {
     DWORD Index = 0;
     std::wstring NewName;
+    std::wstring OriginalName;
+    bool Directory = false;
+    bool StageMerge = false;
 };
 
 struct BackgroundShellPasteJob : BackgroundJobBase
@@ -423,6 +430,7 @@ struct BackgroundShellPasteJob : BackgroundJobBase
     DWORD ClipboardSequenceAtStart = 0;
     HRESULT Result = S_OK;
     bool Aborted = false;
+    std::wstring ErrorPath;
 };
 
 FileActionRecord g_UndoRecord{};
@@ -1606,6 +1614,26 @@ class FileOperationProgressSink final : public IFileOperationProgressSink
 public:
     FileOperationProgressSink() = default;
 
+    HRESULT Result() const { return firstFailure_; }
+    const std::wstring& ErrorPath() const { return errorPath_; }
+    void ObserveResult(HRESULT result, IShellItem* item = nullptr)
+    {
+        DebugLog(L"Shell item result=0x%08lX", static_cast<unsigned long>(result));
+        // A successful HRESULT is not necessarily a completed copy.
+        const bool skipped = result == COPYENGINE_S_USER_IGNORED ||
+            result == COPYENGINE_S_DONT_PROCESS_CHILDREN ||
+            result == COPYENGINE_S_NOT_HANDLED || result == COPYENGINE_S_PENDING;
+        if ((!FAILED(result) && !skipped) || FAILED(firstFailure_))
+            return;
+        firstFailure_ = FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        PWSTR name = nullptr;
+        if (item && SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name)
+            errorPath_ = name;
+        if (name) CoTaskMemFree(name);
+        DebugLog(L"Shell incomplete result=0x%08lX item='%ls'",
+            static_cast<unsigned long>(result), errorPath_.c_str());
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override
     {
         if (!object)
@@ -1639,8 +1667,9 @@ public:
         return CheckCancelled();
     }
 
-    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT result) override
     {
+        ObserveResult(result);
         return S_OK;
     }
 
@@ -1666,8 +1695,9 @@ public:
         return CheckCancelled();
     }
 
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR, HRESULT result, IShellItem*) override
     {
+        ObserveResult(result, item);
         CompleteCurrentProgressItem();
         QueueProgressUpdate(g_ProgressTotal.load(), g_ProgressDone.load());
         return CheckCancelled();
@@ -1684,8 +1714,9 @@ public:
         return CheckCancelled();
     }
 
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR, HRESULT result, IShellItem*) override
     {
+        ObserveResult(result, item);
         CompleteCurrentProgressItem();
         QueueProgressUpdate(g_ProgressTotal.load(), g_ProgressDone.load());
         return CheckCancelled();
@@ -1731,6 +1762,8 @@ private:
         return g_ProgressCancelRequested.load() ? E_ABORT : S_OK;
     }
 
+    HRESULT firstFailure_ = S_OK;
+    std::wstring errorPath_;
     volatile LONG refs_ = 1;
 };
 
@@ -2098,6 +2131,23 @@ bool TransferNativePath(
             return false;
         }
 
+        // A successful API call should also have produced the expected file.
+        WIN32_FILE_ATTRIBUTE_DATA transferredData{};
+        if (!GetFileAttributesExW(transferTarget.c_str(), GetFileExInfoStandard, &transferredData))
+        {
+            errorCode = GetLastError();
+            if (replacingExisting) DeleteFileW(transferTarget.c_str());
+            return false;
+        }
+        if ((transferredData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+            transferredData.nFileSizeHigh != sourceData.nFileSizeHigh ||
+            transferredData.nFileSizeLow != sourceData.nFileSizeLow)
+        {
+            errorCode = ERROR_INVALID_DATA;
+            if (replacingExisting) DeleteFileW(transferTarget.c_str());
+            return false;
+        }
+
         if (replacingExisting)
         {
             if (g_ProgressCancelRequested.load())
@@ -2139,6 +2189,7 @@ bool TransferNativePath(
 
     const DWORD targetAttrs = GetFileAttributesW(target.c_str());
     const bool targetExists = targetAttrs != INVALID_FILE_ATTRIBUTES;
+    DebugLog(L"Native directory source='%ls' target='%ls' merge=%d", source.c_str(), target.c_str(), targetExists);
     if (targetExists && (targetAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
     {
         errorCode = ERROR_ALREADY_EXISTS;
@@ -2363,6 +2414,9 @@ bool RunCancellableFileSystemOperation(
                 transferError, aborted, unsupported))
         {
             errorCode = static_cast<int>(transferError);
+            // Pre-scan may request Shell fallback, but never replay a partially applied transfer.
+            unsupported = false;
+            DebugLog(L"Native transfer failed source='%ls' target='%ls' error=%d", fromPaths[i].c_str(), target.c_str(), errorCode);
             return false;
         }
     }
@@ -2924,6 +2978,97 @@ bool ProgressPasteItemsNeedOverallBar(const std::vector<BackgroundPasteItem>& it
     return items.size() == 1 && ProgressPathNeedsOverallBar(items.front().Source);
 }
 
+// Only for planned virtual folder merges: the Shell ZIP provider extracts into
+// a new directory, then our existing native recursive engine performs the merge.
+struct ShellMergeStage
+{
+    std::wstring Root;
+    std::vector<std::wstring> Sources;
+    std::vector<std::wstring> Targets;
+    ~ShellMergeStage()
+    {
+        if (!Root.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::path(Root), ec);
+            DebugLog(L"Shell staging cleanup '%ls' ec=%d", Root.c_str(), ec.value());
+        }
+    }
+    HRESULT Create()
+    {
+        wchar_t temp[MAX_PATH + 1]{};
+        const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(temp)), temp);
+        if (!length || length >= std::size(temp))
+            return HRESULT_FROM_WIN32(length ? ERROR_INSUFFICIENT_BUFFER : GetLastError());
+        GUID id{};
+        HRESULT hr = CoCreateGuid(&id);
+        if (FAILED(hr)) return hr;
+        wchar_t guid[40]{};
+        if (!StringFromGUID2(id, guid, static_cast<int>(std::size(guid)))) return E_FAIL;
+        const std::wstring path = JoinProgressPath(temp, std::wstring(L"FarFileClipboard-") + guid);
+        if (!CreateDirectoryW(path.c_str(), nullptr)) return HRESULT_FROM_WIN32(GetLastError());
+        Root = path; // own only a directory successfully created by this job
+        return S_OK;
+    }
+};
+
+// Compare staged files with the actual final destination. Extra destination
+// files are intentionally ignored: Replace on a folder means merge, not erase.
+HRESULT VerifyStagedFile(const std::filesystem::path& source,
+                         const std::filesystem::path& target)
+{
+    std::ifstream a(source, std::ios::binary), b(target, std::ios::binary);
+    if (!a || !b) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+    std::array<char, 65536> x{}, y{};
+    for (;;)
+    {
+        if (g_ProgressCancelRequested.load()) return E_ABORT;
+        a.read(x.data(), static_cast<std::streamsize>(x.size()));
+        b.read(y.data(), static_cast<std::streamsize>(y.size()));
+        if (a.bad() || b.bad() || (a.fail() && !a.eof()) || (b.fail() && !b.eof()))
+            return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        if (a.gcount() != b.gcount() || std::memcmp(x.data(), y.data(), static_cast<size_t>(a.gcount())) != 0)
+            return HRESULT_FROM_WIN32(ERROR_CRC);
+        if (a.eof() && b.eof()) return S_OK;
+    }
+}
+
+HRESULT VerifyStagedMerge(const ShellMergeStage& stage, std::wstring& errorPath)
+{
+    namespace fs = std::filesystem;
+    for (size_t i = 0; i < stage.Sources.size(); ++i)
+    {
+        const fs::path source(stage.Sources[i]), target(stage.Targets[i]);
+        auto verify = [&](const fs::path& a, const fs::path& b) -> HRESULT
+        {
+            errorPath = b.wstring();
+            if (g_ProgressCancelRequested.load()) return E_ABORT;
+            const DWORD sa = GetFileAttributesW(a.c_str()), ta = GetFileAttributesW(b.c_str());
+            if (sa == INVALID_FILE_ATTRIBUTES || ta == INVALID_FILE_ATTRIBUTES ||
+                ((sa & FILE_ATTRIBUTE_DIRECTORY) != (ta & FILE_ATTRIBUTE_DIRECTORY)))
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            if ((sa & FILE_ATTRIBUTE_DIRECTORY) == 0) return VerifyStagedFile(a, b);
+            return S_OK;
+        };
+        HRESULT hr = verify(source, target);
+        if (FAILED(hr)) return hr;
+        std::error_code ec;
+        if (fs::is_directory(source, ec))
+        {
+            fs::recursive_directory_iterator it(source, ec), end;
+            for (; !ec && it != end; it.increment(ec))
+            {
+                const fs::path child = it->path();
+                hr = verify(child, target / child.lexically_relative(source));
+                if (FAILED(hr)) return hr;
+            }
+        }
+        if (ec) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+    }
+    errorPath.clear();
+    return S_OK;
+}
+
 bool StartBackgroundShellPaste(
     ShellClipboardData& clip,
     const std::wstring& destination,
@@ -2961,7 +3106,11 @@ bool StartBackgroundShellPaste(
     state->UsePlan = usePlan;
     state->Move = clip.Move;
     state->AllowSystemConflictUi = allowSystemConflictUi;
-    state->ShowSystemProgressUi = g_SystemProgressUi;
+    // A staged merge has two phases; the Far progress dialog covers both.
+    const bool stagedCopy = usePlan && !state->Move &&
+        std::any_of(state->Plan.begin(), state->Plan.end(),
+            [](const auto& item) { return item.StageMerge; });
+    state->ShowSystemProgressUi = g_SystemProgressUi && !stagedCopy;
     state->ClipboardSequenceAtStart = GetClipboardSequenceNumber();
 
     const bool showOverallProgress = state->UsePlan
@@ -2986,6 +3135,14 @@ bool StartBackgroundShellPaste(
             FileOperationProgressSink* progressSink = nullptr;
             DWORD progressCookie = 0;
             bool progressAdvised = false;
+            ShellMergeStage stage;
+            const bool stageMerge = state->UsePlan && !state->Move &&
+                std::any_of(state->Plan.begin(), state->Plan.end(),
+                    [](const auto& item) { return item.StageMerge; });
+            DebugLog(L"Shell paste start move=%d planned=%d stageMerge=%d dest='%ls'",
+                state->Move, state->UsePlan, stageMerge, state->DestinationDirectory.c_str());
+            if (SUCCEEDED(hr) && stageMerge)
+                hr = stage.Create();
 
             if (SUCCEEDED(hr))
             {
@@ -3021,12 +3178,18 @@ bool StartBackgroundShellPaste(
             if (SUCCEEDED(hr))
             {
                 progressSink = new (std::nothrow) FileOperationProgressSink();
-                if (progressSink)
-                    progressAdvised = SUCCEEDED(operation->Advise(progressSink, &progressCookie));
+                if (!progressSink)
+                    hr = E_OUTOFMEMORY;
+                else
+                {
+                    hr = operation->Advise(progressSink, &progressCookie);
+                    progressAdvised = SUCCEEDED(hr);
+                }
 
-                FILEOP_FLAGS flags = FOF_NOCONFIRMMKDIR | FOF_NOCOPYSECURITYATTRIBS;
+                // IFileOperation takes DWORD, not legacy 16-bit FILEOP_FLAGS.
+                DWORD flags = FOF_NOCONFIRMMKDIR | FOF_NOCOPYSECURITYATTRIBS;
                 if (!state->AllowSystemConflictUi)
-                    flags |= FOF_NOCONFIRMATION | FOF_NOERRORUI;
+                    flags |= FOF_NOCONFIRMATION | FOF_NOERRORUI | FOFX_EARLYFAILURE;
 
                 if (!state->ShowSystemProgressUi)
                 {
@@ -3052,7 +3215,7 @@ bool StartBackgroundShellPaste(
                         flags |= FOF_SILENT;
                 }
 
-                hr = operation->SetOperationFlags(flags);
+                if (SUCCEEDED(hr)) hr = operation->SetOperationFlags(flags);
 
                 if (SUCCEEDED(hr) && !state->UsePlan)
                 {
@@ -3067,13 +3230,42 @@ bool StartBackgroundShellPaste(
                         IShellItem* item = nullptr;
                         hr = items->GetItemAt(planItem.Index, &item);
                         if (FAILED(hr) || !item)
+                        {
+                            if (SUCCEEDED(hr)) hr = E_UNEXPECTED;
                             break;
+                        }
 
+                        const std::wstring finalName = planItem.NewName.empty()
+                            ? planItem.OriginalName : planItem.NewName;
+                        const std::wstring finalPath = JoinProgressPath(state->DestinationDirectory, finalName);
+                        DebugLog(L"Shell plan index=%lu name='%ls' target='%ls' directory=%d",
+                            static_cast<unsigned long>(planItem.Index), planItem.OriginalName.c_str(),
+                            finalPath.c_str(), planItem.Directory);
                         const wchar_t* requestedName =
                             planItem.NewName.empty() ? nullptr : planItem.NewName.c_str();
-                        hr = state->Move
-                            ? operation->MoveItem(item, destinationItem, requestedName, nullptr)
-                            : operation->CopyItem(item, destinationItem, requestedName, nullptr);
+                        IShellItem* stageDestination = nullptr;
+                        if (stageMerge)
+                        {
+                            // Isolate each top-level object; never ask the ZIP provider to merge.
+                            const std::wstring folder = JoinProgressPath(stage.Root,
+                                L"item-" + std::to_wstring(planItem.Index));
+                            if (!CreateDirectoryW(folder.c_str(), nullptr))
+                                hr = HRESULT_FROM_WIN32(GetLastError());
+                            if (SUCCEEDED(hr))
+                                hr = SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&stageDestination));
+                            if (SUCCEEDED(hr) && !stageDestination) hr = E_UNEXPECTED;
+                            if (SUCCEEDED(hr))
+                            {
+                                stage.Sources.push_back(JoinProgressPath(folder, planItem.OriginalName));
+                                stage.Targets.push_back(finalPath);
+                                requestedName = nullptr;
+                            }
+                        }
+                        if (SUCCEEDED(hr))
+                            hr = state->Move
+                                ? operation->MoveItem(item, destinationItem, requestedName, nullptr)
+                                : operation->CopyItem(item, stageMerge ? stageDestination : destinationItem, requestedName, nullptr);
+                        if (stageDestination) stageDestination->Release();
                         item->Release();
                         if (FAILED(hr))
                             break;
@@ -3087,7 +3279,17 @@ bool StartBackgroundShellPaste(
             if (SUCCEEDED(hr))
                 hr = operation->PerformOperations();
             if (operation)
-                operation->GetAnyOperationsAborted(&aborted);
+            {
+                const HRESULT abortedResult = operation->GetAnyOperationsAborted(&aborted);
+                if (SUCCEEDED(hr) && FAILED(abortedResult)) hr = abortedResult;
+            }
+            if (progressSink && FAILED(progressSink->Result()))
+            {
+                if (SUCCEEDED(hr)) hr = progressSink->Result();
+                state->ErrorPath = progressSink->ErrorPath();
+            }
+            if (aborted && SUCCEEDED(hr) && !g_ProgressCancelRequested.load())
+                hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
 
             if (operation && progressAdvised)
                 operation->Unadvise(progressCookie);
@@ -3103,11 +3305,52 @@ bool StartBackgroundShellPaste(
                 items->Release();
             if (dataObject)
                 dataObject->Release();
+
+            if (stageMerge && SUCCEEDED(hr) && !aborted && !g_ProgressCancelRequested.load())
+            {
+                // Reject missing or wrong-kind materialized roots BEFORE any real target changes.
+                if (stage.Sources.size() != state->Plan.size())
+                    hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                for (size_t i = 0; SUCCEEDED(hr) && i < stage.Sources.size(); ++i)
+                {
+                    const DWORD attrs = GetFileAttributesW(stage.Sources[i].c_str());
+                    if (attrs == INVALID_FILE_ATTRIBUTES ||
+                        ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) != state->Plan[i].Directory)
+                    {
+                        state->ErrorPath = stage.Sources[i];
+                        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                        break;
+                    }
+                }
+                if (SUCCEEDED(hr))
+                {
+                    int rc = 0;
+                    bool nativeAborted = false, unsupported = false;
+                    DebugLog(L"Shell staging complete; native merge start '%ls'", stage.Root.c_str());
+                    if (!RunCancellableFileSystemOperation(FO_COPY, stage.Sources, stage.Targets,
+                            FOF_MULTIDESTFILES, rc, nativeAborted, unsupported))
+                    {
+                        hr = HRESULT_FROM_WIN32(rc ? static_cast<DWORD>(rc) : ERROR_GEN_FAILURE);
+                        if (nativeAborted) aborted = TRUE;
+                    }
+                    DebugLog(L"Shell native merge end hr=0x%08lX aborted=%d", static_cast<unsigned long>(hr), aborted);
+                    if (SUCCEEDED(hr))
+                    {
+                        hr = VerifyStagedMerge(stage, state->ErrorPath);
+                        DebugLog(L"Shell staged verification hr=0x%08lX path='%ls'",
+                            static_cast<unsigned long>(hr), state->ErrorPath.c_str());
+                    }
+                }
+            }
             if (coInitialized)
                 CoUninitialize();
 
             state->Result = hr;
-            state->Aborted = aborted != FALSE || hr == E_ABORT || g_ProgressCancelRequested.load();
+            state->Aborted = g_ProgressCancelRequested.load() ||
+                ((state->AllowSystemConflictUi || state->ShowSystemProgressUi) &&
+                    (hr == E_ABORT || hr == COPYENGINE_E_USER_CANCELLED));
+            DebugLog(L"Shell paste end hr=0x%08lX aborted=%d errorPath='%ls'",
+                static_cast<unsigned long>(hr), state->Aborted, state->ErrorPath.c_str());
 
             if (g_Info.AdvControl)
             {
@@ -3487,10 +3730,12 @@ bool RunBackgroundShellOperation(
     if (SUCCEEDED(hr))
     {
         sink = new (std::nothrow) FileOperationProgressSink();
-        if (sink)
+        if (!sink)
+            hr = E_OUTOFMEMORY;
+        else
         {
-            const HRESULT adviseResult = operation->Advise(sink, &adviseCookie);
-            advised = SUCCEEDED(adviseResult);
+            hr = operation->Advise(sink, &adviseCookie);
+            advised = SUCCEEDED(hr);
         }
 
         if ((flags & FOF_SILENT) != 0)
@@ -3507,11 +3752,12 @@ bool RunBackgroundShellOperation(
             }
         }
 
-        FILEOP_FLAGS operationFlags =
-            static_cast<FILEOP_FLAGS>(flags & ~FOF_MULTIDESTFILES);
+        DWORD operationFlags = static_cast<DWORD>(flags & ~FOF_MULTIDESTFILES);
         if (operationProgress)
-            operationFlags = static_cast<FILEOP_FLAGS>(operationFlags & ~FOF_SILENT);
-        hr = operation->SetOperationFlags(operationFlags);
+            operationFlags &= ~static_cast<DWORD>(FOF_SILENT);
+        if ((operationFlags & FOF_NOERRORUI) != 0)
+            operationFlags |= FOFX_EARLYFAILURE;
+        if (SUCCEEDED(hr)) hr = operation->SetOperationFlags(operationFlags);
     }
 
     const bool multiDestination = (flags & FOF_MULTIDESTFILES) != 0;
@@ -3590,7 +3836,13 @@ bool RunBackgroundShellOperation(
 
     BOOL anyAborted = FALSE;
     if (operation)
-        operation->GetAnyOperationsAborted(&anyAborted);
+    {
+        const HRESULT abortedResult = operation->GetAnyOperationsAborted(&anyAborted);
+        if (SUCCEEDED(hr) && FAILED(abortedResult)) hr = abortedResult;
+    }
+    if (sink && SUCCEEDED(hr) && FAILED(sink->Result())) hr = sink->Result();
+    if (anyAborted && SUCCEEDED(hr) && !g_ProgressCancelRequested.load())
+        hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
 
     if (operation && advised)
         operation->Unadvise(adviseCookie);
@@ -3601,7 +3853,8 @@ bool RunBackgroundShellOperation(
     if (operationProgress)
         operationProgress->Release();
 
-    aborted = anyAborted != FALSE || hr == E_ABORT || g_ProgressCancelRequested.load();
+    aborted = g_ProgressCancelRequested.load() ||
+        ((flags & FOF_NOERRORUI) == 0 && (hr == E_ABORT || hr == COPYENGINE_E_USER_CANCELLED));
     errorCode = static_cast<int>(hr);
     return SUCCEEDED(hr) && !aborted;
 }
@@ -3646,11 +3899,11 @@ void CompleteBackgroundPaste(BackgroundPasteJob* job)
         }
     }
 
-    if (job->Failed && job->ErrorCode)
+    if (job->Failed)
     {
         ShowMessage(
             std::wstring(Msg(MOperationFailedPrefix)) + L" " +
-            std::to_wstring(job->ErrorCode),
+            std::to_wstring(job->ErrorCode ? job->ErrorCode : ERROR_GEN_FAILURE),
             true);
     }
 
@@ -3681,7 +3934,8 @@ void CompleteBackgroundShellPaste(BackgroundShellPasteJob* job)
     {
         ShowMessage(
             std::wstring(Msg(MOperationFailedPrefix)) + L" HRESULT=" +
-            std::to_wstring(static_cast<unsigned long>(job->Result)),
+            std::to_wstring(static_cast<unsigned long>(job->Result)) +
+            (job->ErrorPath.empty() ? L"" : L"\n" + job->ErrorPath),
             true);
     }
 
@@ -4060,8 +4314,16 @@ bool PasteClipboardFilesToDirectory(const std::wstring& destination)
     }
 
     ClipboardFiles clip;
+    DebugLog(L"Paste destination='%ls' clipboardSequence=%lu", destination.c_str(),
+        static_cast<unsigned long>(GetClipboardSequenceNumber()));
     if (!ReadClipboardFiles(clip))
+    {
+        DebugLog(L"Paste route: virtual Shell IDataObject");
         return PasteShellClipboardToDirectory(destination);
+    }
+    DebugLog(L"Paste route: CF_HDROP move=%d items=%llu", clip.Move,
+        static_cast<unsigned long long>(clip.Paths.size()));
+    for (const auto& path : clip.Paths) DebugLog(L"CF_HDROP source='%ls'", path.c_str());
 
     if (g_PrecheckInvalidOperations)
     {
@@ -4829,8 +5091,9 @@ bool GetShellItemInfo(IShellItem* item, std::wstring& name, bool& directory, std
         return false;
 
     SFGAOF attrs = 0;
-    if (SUCCEEDED(item->GetAttributes(SFGAO_FOLDER, &attrs)))
-        directory = (attrs & SFGAO_FOLDER) != 0;
+    if (FAILED(item->GetAttributes(SFGAO_FOLDER, &attrs)))
+        return false;
+    directory = (attrs & SFGAO_FOLDER) != 0;
 
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath)
@@ -4899,7 +5162,10 @@ bool PasteShellClipboardWithPluginConflicts(
 {
     DWORD count = 0;
     if (FAILED(clip.Items->GetCount(&count)))
-        return false;
+    {
+        ShowMessage(Msg(MPanelItemFailed), true);
+        return true;
+    }
 
     bool stickyDecisionActive = false;
     ConflictChoice stickyChoice = ConflictChoice::Cancel;
@@ -4910,7 +5176,10 @@ bool PasteShellClipboardWithPluginConflicts(
     {
         IShellItem* item = nullptr;
         if (FAILED(clip.Items->GetItemAt(i, &item)) || !item)
-            continue;
+        {
+            ShowMessage(Msg(MPanelItemFailed), true);
+            return true;
+        }
 
         std::wstring originalName;
         std::wstring sourcePath;
@@ -4918,7 +5187,8 @@ bool PasteShellClipboardWithPluginConflicts(
         if (!GetShellItemInfo(item, originalName, directory, sourcePath))
         {
             item->Release();
-            continue;
+            ShowMessage(Msg(MPanelItemFailed), true);
+            return true;
         }
         item->Release();
 
@@ -4993,7 +5263,14 @@ bool PasteShellClipboardWithPluginConflicts(
         }
 
         if (!skipItem)
-            plan.push_back({ i, std::move(newName) });
+        {
+            const std::wstring finalTarget = JoinPath(destination, newName.empty() ? originalName : newName);
+            const bool stageMerge = !clip.Move && (sourcePath.empty() || !PathExists(sourcePath)) &&
+                directory && DirectoryExists(finalTarget);
+            DebugLog(L"Shell plan sourcePath='%ls' finalTarget='%ls' stageMerge=%d",
+                sourcePath.c_str(), finalTarget.c_str(), stageMerge);
+            plan.push_back({ i, std::move(newName), originalName, directory, stageMerge });
+        }
     }
 
     if (plan.empty())
@@ -5455,7 +5732,7 @@ extern "C" __declspec(dllexport) void WINAPI GetGlobalInfoW(GlobalInfo* info)
 
     info->StructSize = sizeof(GlobalInfo);
     info->MinFarVersion = { 3, 0, 0, 4326, VS_RELEASE };
-    info->Version = { 1, 0, 2, 0, VS_RELEASE };
+    info->Version = { 1, 0, 3, 0, VS_RELEASE };
     info->Guid = PluginGuid;
     info->Title = L"FarFileClipboard";
     info->Description = L"Windows file clipboard integration for Far Manager";
@@ -5469,7 +5746,7 @@ extern "C" __declspec(dllexport) void WINAPI SetStartupInfoW(const PluginStartup
         return;
 
     ResetDebugLog();
-    DebugLog(L"=== FarFileClipboard cancellation diagnostic build START ===");
+    DebugLog(L"=== FarFileClipboard 1.0.3 diagnostic build START ===");
     DebugLog(L"debugLogPath='%ls'", DebugLogPath().c_str());
     DebugLog(
         L"SetStartupInfoW info=%p StructSize=%llu ModuleName='%ls'",

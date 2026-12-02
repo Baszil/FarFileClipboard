@@ -17,8 +17,8 @@ echo Packaging universal installer
 echo ============================================================
 
 set "RELEASE_DIR=%CD%\release"
-set "STAGE=%RELEASE_DIR%\FarFileClipboard-1.0.2-all"
-set "ZIP=%RELEASE_DIR%\FarFileClipboard-1.0.2-all.zip"
+set "STAGE=%RELEASE_DIR%\FarFileClipboard-1.0.3-all"
+set "ZIP=%RELEASE_DIR%\FarFileClipboard-1.0.3-all.zip"
 
 if exist "%STAGE%" rmdir /S /Q "%STAGE%"
 if exist "%ZIP%" del /Q "%ZIP%"
@@ -42,10 +42,10 @@ rmdir /S /Q "%STAGE%"
 
 echo.
 echo ALL PACKAGES OK.
-echo   release\FarFileClipboard-1.0.2-x86.zip
-echo   release\FarFileClipboard-1.0.2-x64.zip
-echo   release\FarFileClipboard-1.0.2-ARM64.zip
-echo   release\FarFileClipboard-1.0.2-all.zip
+echo   release\FarFileClipboard-1.0.3-x86.zip
+echo   release\FarFileClipboard-1.0.3-x64.zip
+echo   release\FarFileClipboard-1.0.3-ARM64.zip
+echo   release\FarFileClipboard-1.0.3-all.zip
 popd
 exit /b 0
 
